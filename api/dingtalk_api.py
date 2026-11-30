@@ -43,6 +43,10 @@ class DingTalkApiError(RuntimeError):
 # 服务端"明确拒绝、请求未被受理"的信号 —— 写接口也能安全重试
 _REJECT_HINTS = ("qpslimit", "qps", "throttl", "ratelimit", "toomanyrequests")
 _REJECT_ERRCODES = {88, 90018}  # 请求被限流 / 请求过于频繁
+# 权限类错误：重试没有意义。（钉钉会把权限错误包在 errcode 88 里，
+# 例如 sub_code=60011「应用尚未开通所需的权限」，所以要在限流之后单独判掉）
+_PERMISSION_HINTS = ("requiredscopes", "60011", "尚未开通", "开通所需",
+                     "无权限", "accessdenied", "needauth", "notallow", "未授权")
 # 临时性故障 —— 只有幂等接口可以重试
 _TRANSIENT_HINTS = ("systembusy", "serviceunavailable", "internalerror",
                     "requesttimeout", "serverbusy", "gatewaytimeout")
@@ -62,6 +66,16 @@ def _as_bool(value) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("true", "1", "yes")
     return bool(value)
+
+
+def _as_int(value):
+    """把可能是字符串的数字归一成 int；转不了返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _chunks(items: list, size: int):
@@ -520,6 +534,103 @@ class DingTalkApiClient:
         return rows
 
     # ------------------------------------------------------------------
+    # 考勤：班次名称 / 组织名单
+    # ------------------------------------------------------------------
+    def list_shift_names(self, op_user_id: str = "", max_pages: int = 50) -> dict:
+        """获取所有班次，返回 {班次ID(int): 班次名称}。
+
+        对应「获取班次摘要信息」/topapi/attendance/shift/list（每页 200 条，游标分页）。
+        权限：qyapi_attendance_group_read（考勤组查询权限）。
+        """
+        url = f"{self.OAPI_BASE}/topapi/attendance/shift/list"
+        operator = op_user_id or self.admin_user_id
+        names: dict = {}
+        cursor = 0
+
+        for _ in range(max_pages):
+            data = self._call(
+                "POST", url,
+                idempotent=True,
+                describe=f"获取班次列表(cursor={cursor})",
+                params={"access_token": self.get_access_token()},
+                json={"op_user_id": operator, "cursor": cursor},
+            )
+            page = data.get("result") or {}
+            for item in page.get("result") or []:
+                if not isinstance(item, dict):
+                    continue
+                shift_id = _as_int(item.get("id"))
+                if shift_id is not None:
+                    names[shift_id] = (item.get("name") or "").strip()
+
+            if not _as_bool(page.get("has_more")):
+                return names
+
+            next_cursor = _as_int(page.get("cursor"))
+            if next_cursor is None or next_cursor == cursor:
+                return names
+            cursor = next_cursor
+
+        self.logger.warning("班次翻页达到上限 %d，可能未取全", max_pages)
+        return names
+
+    def collect_org(self, dept_ids, include_sub_departments: bool = True,
+                    max_depth: int = 5) -> dict:
+        """一次遍历部门树，拿到全公司**成员名单**和每个成员的**部门名称**。
+
+        :return: {"users": [{"user_id","name","dept_name"}],
+                  "departments": {dept_id: 名称}}
+
+        成员归属「直接包含他的那个部门」，层级越深越优先。
+        根部门自身的名称接口取不到（listsub 只返回子部门），所以直属根部门的成员部门名为空。
+        """
+        departments: dict = {}
+        users: dict = {}
+        queue = [(int(d), 0, "") for d in dept_ids]
+        visited: set = set()
+        sub_warned = False
+
+        while queue:
+            dept_id, depth, own_name = queue.pop(0)
+            if dept_id in visited:
+                continue
+            visited.add(dept_id)
+            if own_name:
+                departments[dept_id] = own_name
+
+            try:
+                for user in self.list_department_users(dept_id):
+                    user_id = user.get("userid")
+                    if not user_id:
+                        continue
+                    # BFS 越往后层级越深，直接覆盖 = 更细的部门优先
+                    users[user_id] = {
+                        "user_id": user_id,
+                        "name": (user.get("name") or "").strip(),
+                        "dept_name": departments.get(dept_id, ""),
+                    }
+            except DingTalkApiError as e:
+                self.logger.error("获取部门 %s 的成员失败，跳过该部门: %s", dept_id, e)
+
+            if not include_sub_departments or depth >= max_depth:
+                continue
+            try:
+                for sub in self.list_sub_departments(dept_id):
+                    sub_id = _as_int(sub.get("dept_id"))
+                    if sub_id is None:
+                        continue
+                    queue.append((sub_id, depth + 1, (sub.get("name") or "").strip()))
+            except DingTalkApiError as e:
+                if not sub_warned:
+                    self.logger.warning(
+                        "获取子部门失败（通常是缺少「通讯录部门信息读权限」），"
+                        "本次仅统计配置中列出的部门: %s", e,
+                    )
+                    sub_warned = True
+
+        return {"users": list(users.values()), "departments": departments}
+
+    # ------------------------------------------------------------------
     # 审批：同意 / 拒绝任务
     # ------------------------------------------------------------------
     def execute_process_instance(self, process_instance_id: str, task_id,
@@ -763,12 +874,21 @@ class DingTalkApiClient:
         text = cls._payload_text(payload)
         errcode = payload.get("errcode") if isinstance(payload, dict) else None
 
-        # 服务端明确拒绝，请求未被受理 —— 任何接口都可安全重试
-        if (
-            status_code == 429
-            or any(hint in text for hint in _REJECT_HINTS)
-            or errcode in _REJECT_ERRCODES
-        ):
+        # 1) 明确的限流信号。必须先判：
+        #    QPS 报错的 code 是 Forbidden.AccessDenied.QpsLimitForApi，
+        #    含 "accessdenied" 字样，先判权限会把它误判成不可重试
+        if (status_code == 429
+                or any(hint in text for hint in _REJECT_HINTS)):
+            return True, cls._retry_after_from(payload)
+
+        # 2) 权限没开通：重试多少次都一样。
+        #    钉钉会把权限错误包在 errcode 88 里（sub_code=60011），
+        #    所以这一步必须排在下面的 errcode 判断之前
+        if any(hint in text for hint in _PERMISSION_HINTS):
+            return False, None
+
+        # 3) 其它"请求未被受理"的错误码（限流类，且不含权限字样）
+        if errcode in _REJECT_ERRCODES:
             return True, cls._retry_after_from(payload)
 
         # 结果不确定的故障：只有幂等接口可以重试
@@ -789,7 +909,8 @@ class DingTalkApiClient:
             return str(payload).lower()
         return " ".join(
             str(payload.get(key, ""))
-            for key in ("code", "message", "errmsg", "subCode", "subMessage")
+            for key in ("code", "message", "errmsg", "subCode", "subMessage",
+                        "sub_code", "sub_msg")
         ).lower()
 
     @staticmethod

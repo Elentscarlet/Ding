@@ -31,7 +31,8 @@ DEFAULT_DAYS = 7
 DEFAULT_MAX_DAYS = 31
 
 DETAIL_HEADERS = ["日期", "员工userId", "姓名", "打卡类型",
-                  "计划打卡时间", "调整后打卡时间", "班次ID", "考勤组ID", "排班ID"]
+                  "计划打卡时间", "调整后打卡时间", "班次ID", "班次名称",
+                  "考勤组ID", "排班ID"]
 
 CHECK_TYPE_TEXT = {"onduty": "上班", "offduty": "下班"}
 
@@ -180,7 +181,8 @@ def matrix_cell(bucket: Optional[dict]) -> str:
 
 
 def build_detail_rows(rows: Sequence[dict],
-                      name_of: Callable[[str], str]) -> List[dict]:
+                      name_of: Callable[[str], str],
+                      shift_name_of: Optional[Callable] = None) -> List[dict]:
     """明细行：按 日期、姓名、打卡时间 排序。"""
     prepared = []
     for row in rows:
@@ -200,6 +202,7 @@ def build_detail_rows(rows: Sequence[dict],
             "plan_check_time": moment,
             "changed_check_time": _time_part(row.get("changed_check_time")),
             "class_id": row.get("class_id"),
+            "class_name": (shift_name_of(row.get("class_id")) if shift_name_of else ""),
             "group_id": row.get("group_id"),
             "plan_id": row.get("plan_id"),
             "approve_id": row.get("approve_id"),
@@ -234,18 +237,14 @@ def build_matrix(rows: Sequence[dict], days: Sequence[str],
 # ======================================================================
 # Excel
 # ======================================================================
-def build_schedule_workbook(detail_rows: Sequence[dict], matrix: dict,
-                            meta: dict) -> bytes:
-    """生成排班表 xlsx（明细 + 排班矩阵 两个 sheet），返回字节流。"""
-    workbook = Workbook()
-
+def _fill_detail_sheet(sheet, detail_rows: Sequence[dict], meta: dict,
+                       title: str = "明细"):
+    """把明细写进指定 sheet（含表头样式、冻结、筛选、尾部查询条件）。"""
     header_font = Font(bold=True)
     header_fill = PatternFill("solid", fgColor="DDEBF7")
     center = Alignment(horizontal="center", vertical="center")
 
-    # ---------------- 明细 ----------------
-    sheet = workbook.active
-    sheet.title = "明细"
+    sheet.title = title
     sheet.append(DETAIL_HEADERS)
     for cell in sheet[1]:
         cell.font = header_font
@@ -256,13 +255,14 @@ def build_schedule_workbook(detail_rows: Sequence[dict], matrix: dict,
         sheet.append([
             row["date"], row["user_id"], row["name"], row["check_type"],
             row["plan_check_time"], row["changed_check_time"],
-            row["class_id"], row["group_id"], row["plan_id"],
+            row["class_id"], row.get("class_name", ""),
+            row["group_id"], row["plan_id"],
         ])
 
     sheet.freeze_panes = "A2"
     if detail_rows:
         sheet.auto_filter.ref = sheet.dimensions
-    for index, width in enumerate([12, 24, 12, 10, 14, 14, 14, 14, 16], start=1):
+    for index, width in enumerate([12, 24, 12, 10, 14, 14, 14, 16, 14, 16], start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
 
     # 查询条件写在明细尾部，便于回溯口径
@@ -270,6 +270,19 @@ def build_schedule_workbook(detail_rows: Sequence[dict], matrix: dict,
     sheet.append(["查询条件", str(meta.get("range_text") or ""),
                   "天数", str(meta.get("day_count") or ""),
                   "导出时间", str(meta.get("exported_at") or "")])
+    return sheet
+
+
+def build_schedule_workbook(detail_rows: Sequence[dict], matrix: dict,
+                            meta: dict) -> bytes:
+    """生成排班表 xlsx（明细 + 排班矩阵 两个 sheet），返回字节流。"""
+    workbook = Workbook()
+
+    header_font = Font(bold=True)
+    header_fill = PatternFill("solid", fgColor="DDEBF7")
+    center = Alignment(horizontal="center", vertical="center")
+
+    _fill_detail_sheet(workbook.active, detail_rows, meta)
 
     # ---------------- 排班矩阵 ----------------
     matrix_sheet = workbook.create_sheet("排班矩阵")
@@ -306,22 +319,187 @@ def build_schedule_workbook(detail_rows: Sequence[dict], matrix: dict,
 
 
 # ======================================================================
+# WA 施工图版式：人员 / @人员 / 警组 + 一天一列
+# ======================================================================
+WEEKDAY_CN = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+CELL_SEPARATOR = ","        # 与 WA 表一致：一天多个班次用半角逗号连接
+
+
+def wa_date_header(day: str) -> str:
+    """'2026-11-01' -> '11.1（周日）'"""
+    moment = datetime.strptime(day, "%Y-%m-%d").date()
+    return f"{moment.month}.{moment.day}（{WEEKDAY_CN[moment.weekday()]}）"
+
+
+def wa_sheet_title(days: Sequence[str]) -> str:
+    """WA 表的 sheet 名，例如「📅（11.1起）每日上岗表」。"""
+    first = datetime.strptime(days[0], "%Y-%m-%d").date()
+    return f"📅（{first.month}.{first.day}起）每日上岗表"
+
+
+def at_name(name: str) -> str:
+    """「@人员」列：去掉姓名里的所有空白（WA 表里「赵  炀」→「赵炀」）。"""
+    return re.sub(r"\s+", "", name or "")
+
+
+from config_loader import ScheduleConfig
+
+
+def make_shift_labeler(shift_names: Dict[int, str], aliases=None) -> Callable:
+    """返回 class_id -> 班次名称；查不到就退回显示班次ID（便于发现配置缺失）。"""
+    if aliases is None:
+        aliases = ScheduleConfig().shift_aliases
+    mapping = {key: aliases.get(name, name) for key, name in (shift_names or {}).items()}
+
+    def label(class_id):
+        if class_id in (None, ""):
+            return ""
+        if class_id in mapping:
+            return mapping[class_id]
+        try:
+            number = int(class_id)
+        except (TypeError, ValueError):
+            return str(class_id)
+        return mapping.get(number) or str(number)
+
+    return label
+
+
+def build_wa_table(rows: Sequence[dict], days: Sequence[str],
+                   people: Dict[str, str],
+                   dept_of: Optional[Callable[[str], str]] = None,
+                   shift_name_of: Optional[Callable] = None,
+                   failed_days: Sequence[str] = (),
+                   config: Optional[ScheduleConfig] = None) -> dict:
+    """按 WA 施工图组织「每日上岗表」。
+
+    关键点：**people 是全公司名单**，即使某人整段时间没有任何排班记录，
+    也会作为一整行导出（格子全空），对应 WA 表里白羽飞、顾振天那种行。
+
+    :param people: {user_id: 姓名}
+    :param dept_of: user_id -> 警组（部门名）
+    :param shift_name_of: class_id -> 班次名称
+    """
+    people = dict(people or {})
+    dept_of = dept_of or (lambda uid: "")
+    shift_name_of = shift_name_of or (lambda class_id: "")
+
+    # 排班里出现、但不在通讯录名单里的人也要带上
+    for row in rows or []:
+        user_id = str(row.get("userid") or "").strip()
+        if user_id and user_id not in people:
+            people[user_id] = ""
+
+    buckets: Dict[Tuple[str, str], set] = {}
+    for row in rows or []:
+        user_id = str(row.get("userid") or "").strip()
+        day = str(row.get("date") or "").strip()
+        if not user_id or not day:
+            continue
+        label = shift_name_of(row.get("class_id"))
+        if label:
+            buckets.setdefault((user_id, day), set()).add(label)
+
+    config = config or ScheduleConfig()
+    rest_candidates = {}
+    for index, day in enumerate(days):
+        current = date.fromisoformat(day)
+        if current.weekday() < 5 and day not in failed_days:
+            rest_candidates[index] = (current - timedelta(days=1)).isoformat()
+
+    table = []
+    for user_id, name in people.items():
+        cells = [CELL_SEPARATOR.join(sorted(buckets.get((user_id, day), ())))
+                 for day in days]
+        scheduled_days = sum(bool(cell) for cell in cells)
+        for index, previous_day in rest_candidates.items():
+            if not cells[index] and config.rest_after_shift in buckets.get((user_id, previous_day), ()):
+                cells[index] = config.rest_label
+        table.append({
+            "user_id": user_id,
+            "name": name or user_id,
+            "at_name": at_name(name) or user_id,
+            "dept": dept_of(user_id) or "",
+            "cells": cells,
+            "scheduled_days": scheduled_days,
+        })
+
+    # WA 表按警组聚集，组内按姓名
+    table.sort(key=lambda row: (row["dept"], row["name"]))
+    return {
+        "days": list(days),
+        "headers": ["人员", "@人员", "警组"] + [wa_date_header(day) for day in days],
+        "rows": table,
+    }
+
+
+def build_wa_workbook(wa: dict, detail_rows: Sequence[dict], meta: dict) -> bytes:
+    """按 WA 施工图生成 xlsx：第 1 个 sheet 是每日上岗表，第 2 个是明细。"""
+    workbook = Workbook()
+
+    header_font = Font(bold=True)
+    header_fill = PatternFill("solid", fgColor="DDEBF7")
+    center = Alignment(horizontal="center", vertical="center")
+
+    sheet = workbook.active
+    sheet.title = str(meta.get("sheet_title") or "每日上岗表")
+    sheet.append(wa["headers"])
+    for cell in sheet[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = center
+
+    sheet.append([])          # WA 表第 2 行是空行，数据从第 3 行开始
+    for row in wa["rows"]:
+        sheet.append([row["name"], row["at_name"], row["dept"]] + row["cells"])
+
+    # 列宽按 WA 施工图：人员/@"人员 9、警组 6、日期列前 9 个 16、之后 17
+    sheet.column_dimensions["A"].width = 9
+    sheet.column_dimensions["B"].width = 9
+    sheet.column_dimensions["C"].width = 6
+    for index in range(4, 4 + len(wa["days"])):
+        sheet.column_dimensions[get_column_letter(index)].width = 16 if index < 13 else 17
+    for row in sheet.iter_rows(min_row=1):
+        for cell in row[3:]:
+            cell.alignment = center
+
+    # 班次名称取不到时（多为缺「考勤组查询权限」），在表尾写明原因，
+    # 免得拿到文件的人以为那些数字是正常值
+    if meta.get("shift_names_ok") is False:
+        sheet.append([])
+        sheet.append([
+            "说明",
+            "班次名称未能取到（通常是应用未开通「考勤组查询权限」"
+            "qyapi_attendance_group_read），格子里显示的是班次ID，不是状态。",
+        ])
+
+    _fill_detail_sheet(workbook.create_sheet("明细"), detail_rows, meta)
+
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+# ======================================================================
 # 一句话汇总（机器人回复用）
 # ======================================================================
 def format_schedule_markdown(matrix: dict, detail_rows: Sequence[dict],
                              failed_days: Sequence[str] = (),
                              note: Optional[str] = None) -> str:
     days = matrix["days"]
+    rows = matrix["rows"]
+    unscheduled = sum(1 for row in rows if not row.get("scheduled_days"))
     lines = [
-        "### 排班表",
+        "### 每日上岗表",
         f"**范围**：{days[0]} ~ {days[-1]}（{len(days)} 天）",
-        f"**人员**：{len(matrix['rows'])} 人　**排班记录**：{len(detail_rows)} 条",
+        f"**人员**：{len(rows)} 人（其中 {unscheduled} 人全程无排班）"
+        f"　**排班记录**：{len(detail_rows)} 条",
     ]
     if note:
         lines.append(f"**提示**：{note}")
     if failed_days:
         lines.append(f"**未取到**：{'、'.join(failed_days)}")
-    if not matrix["rows"]:
+    if not rows:
         lines.append("")
         lines.append("该范围内没有排班数据。")
     return "  \n".join(lines)

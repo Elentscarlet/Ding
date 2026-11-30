@@ -151,7 +151,14 @@ class ScheduleConfig:
     default_days: int = 7            # 不写日期时默认导出最近几天
     max_days: int = 31               # 单次最多导出天数（接口按天查，天数越多调用越多）
     page_size: int = 200             # 分页大小，接口上限 200
+    shift_aliases: dict = field(default_factory=lambda: {"办公室": "在岗", "值班1": "值班"})
+    department_aliases: dict = field(default_factory=lambda: {
+        "支队领导": "LD", "案侦1": "AZ", "案侦2": "AZ", "监管": "JK", "综指": "ZH"})
+    exclude_empty_department: bool = True
+    rest_after_shift: str = "值班"
+    rest_label: str = "休息"
     file_name_prefix: str = "排班表"
+    cache_ttl: int = 1800            # 全公司名单/班次名称缓存秒数（部门树逐个查，较费调用）
 
 
 @dataclass
@@ -175,7 +182,25 @@ def _build_schedule_config(raw: dict) -> ScheduleConfig:
         max_days=int(sc.get("max_days", 31)),
         page_size=int(sc.get("page_size", 200)),
         file_name_prefix=str(sc.get("file_name_prefix", "排班表")).strip() or "排班表",
+        cache_ttl=int(sc.get("cache_ttl", 1800)),
     )
+
+    for key in ("shift_aliases", "department_aliases"):
+        if key in sc:
+            mapping = sc[key]
+            if not isinstance(mapping, dict) or not all(
+                isinstance(v, str) and v.strip() for pair in mapping.items() for v in pair
+            ):
+                raise ValueError(f"schedule.{key} 必须是非空名称之间的映射")
+            setattr(cfg, key, {k.strip(): v.strip() for k, v in mapping.items()})
+    cfg.exclude_empty_department = sc.get("exclude_empty_department", cfg.exclude_empty_department)
+    if not isinstance(cfg.exclude_empty_department, bool):
+        raise ValueError("schedule.exclude_empty_department 必须为 true 或 false")
+    for key in ("rest_after_shift", "rest_label"):
+        value = sc.get(key, getattr(cfg, key))
+        if not isinstance(value, str) or (key == "rest_label" and not value.strip()):
+            raise ValueError(f"schedule.{key} 名称无效")
+        setattr(cfg, key, value.strip())
 
     if cfg.default_days < 1:
         raise ValueError("schedule.default_days 必须大于 0")
@@ -185,6 +210,8 @@ def _build_schedule_config(raw: dict) -> ScheduleConfig:
         raise ValueError("schedule.default_days 不能大于 schedule.max_days")
     if not (1 <= cfg.page_size <= 200):
         raise ValueError("schedule.page_size 取值 1~200（接口 size 上限 200）")
+    if cfg.cache_ttl < 0:
+        raise ValueError("schedule.cache_ttl 不能为负")
     return cfg
 
 

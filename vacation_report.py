@@ -74,8 +74,10 @@ def classify_record(record: dict) -> Optional[str]:
         if status == "success":
             return KIND_LEAVE
         if status == "revoke":
-            return KIND_LEAVE_NEG
-        return None  # 申请中 / 被拒 / 用户自己撤销申请，都不影响余额
+            # 钉钉审批中：申请后修改/撤销，在记录中之后只留下revoke，没有之前申请的数据，因此明细中不记录这次记录
+            return None
+            # return KIND_LEAVE_NEG
+        return None
 
     if record_type in ("modify_quota", "update"):
         if cal_type == "insert":

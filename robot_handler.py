@@ -23,6 +23,7 @@
 
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import List, Optional, Sequence
 
@@ -35,9 +36,10 @@ from cashflow_report import (build_cashflow_workbook,
                              format_summary_markdown)
 from checkin_report import (build_result, build_workbook, export_row_groups,
                             format_summary_markdown as format_checkin_markdown)
-from schedule_report import (build_detail_rows, build_matrix, build_name_map,
-                             build_schedule_workbook, fetch_schedules,
-                             format_schedule_markdown, resolve_date_range)
+from schedule_report import (build_detail_rows, build_wa_table,
+                             build_wa_workbook, fetch_schedules,
+                             format_schedule_markdown, make_shift_labeler,
+                             resolve_date_range, wa_sheet_title)
 from vacation_report import (balance_range, build_balance,
                              build_balance_workbook, format_balance_markdown)
 
@@ -267,6 +269,13 @@ class CheckinRobotHandler(AsyncChatbotHandler):
         self.hours_per_day = hours_per_day
         self.cashflow = cashflow
         self.schedule_cfg = schedule_cfg
+        # 排班用到的缓存（部门树要逐个部门查，不宜每次指令都重跑）
+        # 名单与班次名称分开缓存：任何一边失败都不写入缓存，
+        # 否则一次权限/网络失败会被锁定整个 cache_ttl，之后一直退化成数字
+        self._org_cache = None
+        self._org_at = 0.0
+        self._shift_cache = None
+        self._shift_at = 0.0
 
     # ------------------------------------------------------------------
     # 入口（注意：AsyncChatbotHandler 要求 process 不是 async）
@@ -642,7 +651,12 @@ class CheckinRobotHandler(AsyncChatbotHandler):
         )
 
         rows, failed_days = fetch_schedules(self.api, days, self.logger)
-        if not rows:
+        previous_rows = []
+        first_day = date.fromisoformat(days[0])
+        if cfg.rest_after_shift and first_day.weekday() < 5 and days[0] not in failed_days:
+            previous_day = (first_day - timedelta(days=1)).isoformat()
+            previous_rows, _ = fetch_schedules(self.api, [previous_day], self.logger)
+        if not rows and not previous_rows:
             extra = f"（失败日期：{'、'.join(failed_days)}）" if failed_days else ""
             self._reply(
                 incoming, "排班",
@@ -652,19 +666,51 @@ class CheckinRobotHandler(AsyncChatbotHandler):
             )
             return
 
-        user_ids = sorted({str(r.get("userid") or "").strip()
-                           for r in rows if r.get("userid")})
-        names = build_name_map(self.user_store, user_ids, self.logger)
-        name_of = lambda uid: names.get(uid) or (uid or "-")    # noqa: E731
+        ctx = self._load_schedule_context()
+        org_users = ctx["org"].get("users") or []
+        people = {}
+        dept_map = {}
+        for person in org_users:
+            dept = (person.get("dept_name") or "").strip()
+            if dept or not cfg.exclude_empty_department:
+                uid = str(person["user_id"]).strip()
+                people[uid] = person.get("name") or uid
+                dept_map[uid] = cfg.department_aliases.get(dept, dept)
 
-        detail_rows = build_detail_rows(rows, name_of)
-        matrix = build_matrix(rows, days, name_of)
+        if not cfg.exclude_empty_department:
+            for row in previous_rows + rows:
+                uid = str(row.get("userid") or "").strip()
+                if uid:
+                    people.setdefault(uid, uid)
+        rows = [row for row in rows if str(row.get("userid") or "").strip() in people]
+        previous_rows = [row for row in previous_rows
+                         if str(row.get("userid") or "").strip() in people]
+        if not people:
+            self._reply(incoming, "排班", "通讯录中未取到有警组的人员，无法统计排班。")
+            return
+
+        name_of = people.get
+        shift_label = make_shift_labeler(ctx["shift_names"], cfg.shift_aliases)
+        detail_rows = build_detail_rows(rows, name_of, shift_label)
+        wa = build_wa_table(
+            previous_rows + rows, days, people,
+            dept_of=lambda uid: dept_map.get(uid, ""),
+            shift_name_of=shift_label,
+            failed_days=failed_days,
+            config=cfg,
+        )
+
         filename = f"{cfg.file_name_prefix}_{from_date}_{to_date}.xlsx"
-        payload = build_schedule_workbook(detail_rows, matrix, {
+        shift_ok = bool(ctx.get("shift_names_ok", True))
+        payload = build_wa_workbook(wa, detail_rows, {
             "range_text": f"{from_date} ~ {to_date}",
             "day_count": len(days),
             "exported_at": datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S"),
+            "sheet_title": wa_sheet_title(days),
+            "shift_names_ok": shift_ok,
         })
+        if not shift_ok:
+            note = (note + "；" if note else "") + "班次名称未取到，格子里显示的是班次ID"
 
         try:
             self.api.send_file_to_user(
@@ -682,13 +728,80 @@ class CheckinRobotHandler(AsyncChatbotHandler):
 
         self.logger.info(
             "排班表已发送 | userId=%s | 文件=%s | %d 人 | 明细=%d 条 | %d 字节",
-            user_id, filename, len(matrix["rows"]), len(detail_rows), len(payload),
+            user_id, filename, len(wa["rows"]), len(detail_rows), len(payload),
         )
         self._reply(
             incoming, "排班表已导出",
-            format_schedule_markdown(matrix, detail_rows, failed_days, note)
+            format_schedule_markdown(wa, detail_rows, failed_days, note)
             + f"  \n已把 **{filename}** 私发给你。",
         )
+
+    # ------------------------------------------------------------------
+    def _load_schedule_context(self) -> dict:
+        """取「全公司名单 + 部门名 + 班次名称」，带 TTL 缓存。
+
+        部门树要逐个部门查成员，比较费调用，所以按 schedule.cache_ttl 缓存。
+        **只有拿到有效结果才写缓存**：权限没开通/接口失败时会立刻重试，
+        不会把一次失败锁住整个 TTL（否则格子里会一直是班次ID）。
+        """
+        now = time.monotonic()
+        ttl = max(int(getattr(self.schedule_cfg, "cache_ttl", 1800) or 0), 0)
+
+        # ---------- 1. 通讯录名单 ----------
+        org = self._org_cache
+        org_fresh = org is not None and (ttl == 0 or now - self._org_at < ttl)
+        if not org_fresh:
+            fetched = {"users": [], "departments": {}}
+            if self.department_ids:
+                try:
+                    fetched = self.api.collect_org(
+                        self.department_ids, self.include_sub_departments
+                    )
+                except Exception as e:
+                    self.logger.error(
+                        "拉取通讯录名单失败，无排班人员可能缺失: %s", e, exc_info=True
+                    )
+            else:
+                self.logger.warning("checkin.department_ids 未配置，无法带出「无排班」人员")
+
+            if fetched.get("users"):
+                self._org_cache, self._org_at = fetched, now
+                org = fetched
+                self.logger.info(
+                    "通讯录名单已刷新 | 成员=%d | 部门=%d",
+                    len(fetched["users"]), len(fetched.get("departments") or {}),
+                )
+            else:
+                # 拉不到就沿用旧缓存（可能为空），但绝不把空结果写进缓存
+                org = org or fetched
+        org = org or {"users": [], "departments": {}}
+
+        # ---------- 2. 班次名称 ----------
+        shift_names = self._shift_cache
+        shift_fresh = shift_names is not None and (ttl == 0 or now - self._shift_at < ttl)
+        if not shift_fresh:
+            fetched = {}
+            try:
+                fetched = self.api.list_shift_names()
+            except Exception as e:
+                self.logger.warning(
+                    "获取班次名称失败（多为未开通「考勤组查询权限」"
+                    "qyapi_attendance_group_read），格子里将退回显示班次ID: %s", e,
+                )
+            if fetched:
+                self._shift_cache, self._shift_at = fetched, now
+                shift_names = fetched
+                self.logger.info("班次名称已刷新 | %d 条", len(fetched))
+            else:
+                shift_names = shift_names or {}
+        shift_names = shift_names or {}
+
+        if not shift_names:
+            self.logger.warning(
+                "班次名称为空：本次导出格子会显示班次ID（不会缓存，下次指令会重新尝试）"
+            )
+        return {"org": org, "shift_names": shift_names,
+                "shift_names_ok": bool(shift_names)}
 
     # ------------------------------------------------------------------
     def _reply(self, incoming: ChatbotMessage, title: str, text: str):

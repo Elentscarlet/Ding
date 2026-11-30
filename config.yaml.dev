@@ -77,3 +77,11 @@ robot:
   max_summary_rows: 30         # 聊天里最多展示多少条（地点/日期），超出会提示用导出
   export_limit: 20000          # 单次导出上限行数
   file_name_prefix: "外勤打卡记录"
+
+schedule:
+  shift_aliases: {办公室: 在岗, 值班1: 值班}
+  department_aliases: {支队领导: LD, 案侦1: AZ, 案侦2: AZ, 监管: JK, 综指: ZH}
+  exclude_empty_department: true
+  # 使用映射后的班次名；填 "" 可关闭次日工作日补休
+  rest_after_shift: 值班
+  rest_label: 休息
