@@ -157,6 +157,9 @@ class ScheduleConfig:
     exclude_empty_department: bool = True
     rest_after_shift: str = "值班"
     rest_label: str = "休息"
+    swap_process_code: str = ""
+    swap_date_field: str = "DDDateField_1A893L1G2J1C0"
+    swap_contact_field: str = "InnerContactField_3OH0U5DW24W0"
     file_name_prefix: str = "排班表"
     cache_ttl: int = 1800            # 全公司名单/班次名称缓存秒数（部门树逐个查，较费调用）
 
@@ -196,9 +199,12 @@ def _build_schedule_config(raw: dict) -> ScheduleConfig:
     cfg.exclude_empty_department = sc.get("exclude_empty_department", cfg.exclude_empty_department)
     if not isinstance(cfg.exclude_empty_department, bool):
         raise ValueError("schedule.exclude_empty_department 必须为 true 或 false")
-    for key in ("rest_after_shift", "rest_label"):
+    for key in ("rest_after_shift", "rest_label", "swap_process_code",
+                "swap_date_field", "swap_contact_field"):
         value = sc.get(key, getattr(cfg, key))
-        if not isinstance(value, str) or (key == "rest_label" and not value.strip()):
+        if not isinstance(value, str) or (
+            key not in ("rest_after_shift", "swap_process_code") and not value.strip()
+        ):
             raise ValueError(f"schedule.{key} 名称无效")
         setattr(cfg, key, value.strip())
 

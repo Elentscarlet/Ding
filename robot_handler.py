@@ -36,7 +36,7 @@ from cashflow_report import (build_cashflow_workbook,
                              format_summary_markdown)
 from checkin_report import (build_result, build_workbook, export_row_groups,
                             format_summary_markdown as format_checkin_markdown)
-from schedule_report import (build_detail_rows, build_wa_table,
+from schedule_report import (build_detail_rows, build_wa_table, fetch_shift_swaps,
                              build_wa_workbook, fetch_schedules,
                              format_schedule_markdown, make_shift_labeler,
                              resolve_date_range, wa_sheet_title)
@@ -652,10 +652,13 @@ class CheckinRobotHandler(AsyncChatbotHandler):
 
         rows, failed_days = fetch_schedules(self.api, days, self.logger)
         previous_rows = []
+        swap_days = list(days)
         first_day = date.fromisoformat(days[0])
         if cfg.rest_after_shift and first_day.weekday() < 5 and days[0] not in failed_days:
             previous_day = (first_day - timedelta(days=1)).isoformat()
-            previous_rows, _ = fetch_schedules(self.api, [previous_day], self.logger)
+            previous_rows, failed_previous = fetch_schedules(self.api, [previous_day], self.logger)
+            if not failed_previous:
+                swap_days.insert(0, previous_day)
         if not rows and not previous_rows:
             extra = f"（失败日期：{'、'.join(failed_days)}）" if failed_days else ""
             self._reply(
@@ -692,12 +695,16 @@ class CheckinRobotHandler(AsyncChatbotHandler):
         name_of = people.get
         shift_label = make_shift_labeler(ctx["shift_names"], cfg.shift_aliases)
         detail_rows = build_detail_rows(rows, name_of, shift_label)
+        swaps, swap_issues = fetch_shift_swaps(self.api, swap_days, cfg, self.tz, self.logger)
+        if swap_issues:
+            note = (note + "；" if note else "") + f"有 {swap_issues} 项换班审批查询或解析异常，上岗表可能未包含全部换班"
         wa = build_wa_table(
             previous_rows + rows, days, people,
             dept_of=lambda uid: dept_map.get(uid, ""),
             shift_name_of=shift_label,
             failed_days=failed_days,
             config=cfg,
+            swaps=swaps,
         )
 
         filename = f"{cfg.file_name_prefix}_{from_date}_{to_date}.xlsx"

@@ -17,6 +17,7 @@
 """
 
 import io
+import json
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -26,6 +27,10 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from checkin_report import resolve_range
+from api import DingTalkApiError
+from config_loader import ScheduleConfig
+
+ShiftSwap = Tuple[str, str, str]  # 日期、发起人 userId、联系人 userId
 
 DEFAULT_DAYS = 7
 DEFAULT_MAX_DAYS = 31
@@ -342,9 +347,6 @@ def at_name(name: str) -> str:
     return re.sub(r"\s+", "", name or "")
 
 
-from config_loader import ScheduleConfig
-
-
 def make_shift_labeler(shift_names: Dict[int, str], aliases=None) -> Callable:
     """返回 class_id -> 班次名称；查不到就退回显示班次ID（便于发现配置缺失）。"""
     if aliases is None:
@@ -365,12 +367,90 @@ def make_shift_labeler(shift_names: Dict[int, str], aliases=None) -> Callable:
     return label
 
 
+def _contact_ids(value) -> set:
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return set()
+        if value.startswith(("[", "{", '"')):
+            try:
+                return _contact_ids(json.loads(value))
+            except ValueError:
+                return set()
+        return {value}
+    if isinstance(value, list):
+        return set().union(*(_contact_ids(item) for item in value))
+    if isinstance(value, dict):
+        for key in ("userId", "userid", "userIds", "users"):
+            if key in value:
+                return _contact_ids(value[key])
+    return set()
+
+
+def fetch_shift_swaps(api, days: Sequence[str], config: ScheduleConfig,
+                      tz: timezone, logger) -> Tuple[List[ShiftSwap], int]:
+    """按排班涉及月份查发起的审批，按换班日期筛选。"""
+    if not config.swap_process_code or not days:
+        return [], 0
+    months = sorted({date.fromisoformat(day).replace(day=1) for day in days})
+    now = datetime.now(tz)
+    ids = {}
+    issues = 0
+    for month in months:
+        start = datetime.combine(month, datetime.min.time(), tz)
+        next_month = (month + timedelta(days=32)).replace(day=1)
+        end = min(datetime.combine(next_month, datetime.min.time(), tz), now)
+        if end <= start:
+            continue
+        try:
+            ids.update(dict.fromkeys(api.list_process_instance_ids(
+                config.swap_process_code, int(start.timestamp() * 1000),
+                int(end.timestamp() * 1000), statuses=["COMPLETED"],
+            )))
+        except DingTalkApiError as exc:
+            logger.warning("换班审批列表查询失败 | month=%s | %s", month, exc)
+            issues += 1
+
+    wanted_days = set(days)
+    swaps = []
+    for instance_id in ids:
+        try:
+            detail = api.get_process_instance(instance_id).get("result") or {}
+        except DingTalkApiError as exc:
+            logger.warning("换班审批详情查询失败 | instanceId=%s | %s", instance_id, exc)
+            issues += 1
+            continue
+        if detail.get("status") != "COMPLETED" or detail.get("result") != "agree":
+            continue
+        fields = {item.get("id"): item for item in detail.get("formComponentValues") or []}
+        raw_day = fields.get(config.swap_date_field, {}).get("value")
+        try:
+            day = datetime.fromisoformat(str(raw_day)).date().isoformat()
+        except ValueError:
+            logger.warning("换班审批日期无效 | instanceId=%s", instance_id)
+            issues += 1
+            continue
+        if day not in wanted_days:
+            continue
+        contact = fields.get(config.swap_contact_field, {})
+        contacts = _contact_ids(contact.get("extValue")) or _contact_ids(contact.get("value"))
+        originator = str(detail.get("originatorUserId") or "").strip()
+        if not originator or len(contacts) != 1 or originator in contacts:
+            logger.warning("换班审批人员无效 | instanceId=%s", instance_id)
+            issues += 1
+            continue
+        swaps.append((str(detail.get("finishTime") or detail.get("createTime") or ""),
+                      instance_id, (day, originator, contacts.pop())))
+    return [swap for _, _, swap in sorted(swaps)], issues
+
+
 def build_wa_table(rows: Sequence[dict], days: Sequence[str],
                    people: Dict[str, str],
                    dept_of: Optional[Callable[[str], str]] = None,
                    shift_name_of: Optional[Callable] = None,
                    failed_days: Sequence[str] = (),
-                   config: Optional[ScheduleConfig] = None) -> dict:
+                   config: Optional[ScheduleConfig] = None,
+                   swaps: Sequence[ShiftSwap] = ()) -> dict:
     """按 WA 施工图组织「每日上岗表」。
 
     关键点：**people 是全公司名单**，即使某人整段时间没有任何排班记录，
@@ -399,6 +479,12 @@ def build_wa_table(rows: Sequence[dict], days: Sequence[str],
         label = shift_name_of(row.get("class_id"))
         if label:
             buckets.setdefault((user_id, day), set()).add(label)
+
+    for day, originator, contact in swaps:
+        if day in failed_days or originator not in people or contact not in people:
+            continue
+        first, second = (originator, day), (contact, day)
+        buckets[first], buckets[second] = buckets.get(second, set()), buckets.get(first, set())
 
     config = config or ScheduleConfig()
     rest_candidates = {}

@@ -150,3 +150,7 @@ schedule:
   # 使用映射后的班次名；填 "" 可关闭次日工作日补休
   rest_after_shift: 值班
   rest_label: 休息
+  # 换班审批模板，留空可关闭；字段填写审批表单组件 ID
+  swap_process_code: PROC-A9458E07-1236-4AC0-9B17-18B3D39F9075
+  swap_date_field: DDDateField_1A893L1G2J1C0
+  swap_contact_field: InnerContactField_3OH0U5DW24W0
