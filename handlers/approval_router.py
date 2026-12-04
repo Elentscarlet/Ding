@@ -75,4 +75,5 @@ class ApprovalEventRouter(dingtalk_stream.EventHandler):
                 "审批处理器执行失败 | processCode=%s | instanceId=%s | %s",
                 process_code, instance_id, e, exc_info=True,
             )
+            return AckMessage.STATUS_SYSTEM_EXCEPTION, "审批事件处理失败"
         return AckMessage.STATUS_OK, "OK"

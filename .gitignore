@@ -9,6 +9,7 @@ config.local.yaml
 # 日志（含员工姓名、工号、打卡位置等业务数据）
 logs/
 *.log
+/leave_offsets.sqlite3*
 
 # Python
 __pycache__/

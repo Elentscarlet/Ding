@@ -30,7 +30,7 @@ from checkin_report import resolve_range
 from api import DingTalkApiError
 from config_loader import ScheduleConfig
 
-ShiftSwap = Tuple[str, str, str]  # 日期、发起人 userId、联系人 userId
+ShiftSwap = Tuple[str, str, str]  # 日期、发起人 userId、联系人 userId 或姓名
 
 DEFAULT_DAYS = 7
 DEFAULT_MAX_DAYS = 31
@@ -381,7 +381,7 @@ def _contact_ids(value) -> set:
     if isinstance(value, list):
         return set().union(*(_contact_ids(item) for item in value))
     if isinstance(value, dict):
-        for key in ("userId", "userid", "userIds", "users"):
+        for key in ("userId", "userid", "userIds", "users", "name"):
             if key in value:
                 return _contact_ids(value[key])
     return set()
@@ -480,9 +480,19 @@ def build_wa_table(rows: Sequence[dict], days: Sequence[str],
         if label:
             buckets.setdefault((user_id, day), set()).add(label)
 
+    ids_by_name = {}
+    for uid, name in people.items():
+        if name:
+            ids_by_name.setdefault(at_name(name), []).append(uid)
+
     for day, originator, contact in swaps:
-        if day in failed_days or originator not in people or contact not in people:
+        if day in failed_days or originator not in people:
             continue
+        if contact not in people:
+            matches = ids_by_name.get(at_name(contact), ())
+            if len(matches) != 1:
+                continue
+            contact = matches[0]
         first, second = (originator, day), (contact, day)
         buckets[first], buckets[second] = buckets.get(second, set()), buckets.get(first, set())
 

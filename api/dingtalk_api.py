@@ -201,6 +201,19 @@ class DingTalkApiClient:
             ],
         }
 
+        return self._write_vacation_quota(user_id, url, params, body)
+
+    def set_leave_quota_hours(self, quota, total_hundredths, instance):
+        entry = {key: quota[key] for key in
+                 ("userid", "leave_code", "quota_cycle", "start_time", "end_time")}
+        entry.update(quota_num_per_hour=total_hundredths,
+                     reason=f"请假抵扣差额 {instance}")
+        return self._write_vacation_quota(
+            entry["userid"], f"{self.OAPI_BASE}/topapi/attendance/vacation/quota/update",
+            {"access_token": self.get_access_token()},
+            {"op_userid": self.admin_user_id, "leave_quotas": [entry]})
+
+    def _write_vacation_quota(self, user_id, url, params, body):
         # 写接口非幂等：只有服务端明确拒绝（限流等）才允许重试
         data = self._call(
             "POST", url,
@@ -829,7 +842,7 @@ class DingTalkApiClient:
                     parsed = False
                     data = {"message": (resp.text or "")[:500]}
             except requests.RequestException as e:
-                data = {"message": f"{type(e).__name__}: {e}"}
+                data = {"message": type(e).__name__}
 
             failed = (
                 not parsed

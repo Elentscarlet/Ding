@@ -22,6 +22,7 @@
       人工审批人仍会看到这张单子。）
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -31,6 +32,7 @@ from datetime import datetime, timezone
 from typing import List, Optional, Sequence, Tuple
 
 from api import DingTalkApiClient, DingTalkApiError
+from handlers import leave_offset
 
 # 表单里"未找到该字段"时的处理：skip（默认，安全）或 reject
 ON_MISSING_SKIP = "skip"
@@ -372,6 +374,10 @@ class ApprovalCheckHandler:
 
     # ------------------------------------------------------------------
     async def handle(self, data: dict):
+        if (self.process_code == leave_offset.PROCESS and data.get("type") == "finish"
+                and data.get("result") != "refuse" and not self.cfg.dry_run):
+            await asyncio.to_thread(leave_offset.reconcile, self.api, data["processInstanceId"], self.tz)
+            return
         if (data.get("type") or "") != self.STATUS_START:
             return
 
@@ -403,6 +409,12 @@ class ApprovalCheckHandler:
                 on_missing=getattr(self.cfg, "on_missing_field", ON_MISSING_SKIP),
                 components=index_components(form),
             )
+            offset = values.get(leave_offset.FIELD, values.get("抵扣假期"))
+            if self.process_code == leave_offset.PROCESS and offset is not None and str(offset).strip():
+                try:
+                    leave_offset.hundredths(offset)
+                except (ArithmeticError, ValueError):
+                    failures.append("抵扣假期请填写非负小时数，最多两位小数")
             for message in warnings:
                 self.logger.warning("审批校验规则告警 | instanceId=%s | %s", instance_id, message)
 
