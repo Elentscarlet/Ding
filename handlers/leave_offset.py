@@ -1,4 +1,4 @@
-"""按请假流水与抵扣小时数之差调整同一假期周期的额度。"""
+"""在同一假期周期先补回套件扣假，再按审批单填写的小时数扣除。"""
 import json
 import sqlite3
 from contextlib import closing
@@ -41,12 +41,14 @@ def reconcile(api, instance, tz, ledger=None):
         db.execute("CREATE TABLE IF NOT EXISTS adjustments (event TEXT PRIMARY KEY, root TEXT, user TEXT, code TEXT, cycle TEXT, delta INTEGER, done INTEGER)")
         db.execute("BEGIN IMMEDIATE")
         seen = db.execute("SELECT done FROM adjustments WHERE event=?", (instance,)).fetchone()
-        if seen and seen[0]:
+        if seen and seen[0] == 1:
             return
-        if db.execute("SELECT 1 FROM adjustments WHERE user=? AND done=0", (user,)).fetchone():
+        if db.execute("SELECT 1 FROM adjustments WHERE user=? AND done<>1", (user,)).fetchone():
             raise RuntimeError("上次余额写入结果待核对，请检查抵扣台账")
         old = db.execute("SELECT code,cycle,SUM(delta) FROM adjustments WHERE root=? AND user=? GROUP BY code,cycle HAVING SUM(delta)<>0", (root,user)).fetchall()
         desired = 0
+        target = 0
+        native = 0
         if supplied and action != "REVOKE":
             target = hundredths(value)
             holiday = fields.get("DDHolidayField") or fields["DDHolidayField-J2BWEN12"]
@@ -62,7 +64,8 @@ def reconcile(api, instance, tz, ledger=None):
                     and int(r["startTime"]) == start and int(r["endTime"]) == end}
             if len(rows) != 1:
                 raise RuntimeError("未找到唯一匹配的已扣假流水")
-            desired = abs(int(next(iter(rows.values()))["recordNumPerHour"])) - target
+            native = abs(int(next(iter(rows.values()))["recordNumPerHour"]))
+            desired = native - target
         elif old:
             code = old[0][0]
         else:
@@ -70,7 +73,7 @@ def reconcile(api, instance, tz, ledger=None):
         if old and (len(old) != 1 or old[0][0] != code):
             raise RuntimeError("修正涉及多个假期账户，请人工核对")
         delta = desired - (old[0][2] if old else 0)
-        if not delta:
+        if not delta and not native and not target:
             return
         quotas = api.get_vacation_quota(user, code)["result"]["leave_quotas"]
         matches = [q for q in quotas if q["userid"] == user and q["leave_code"] == code
@@ -83,6 +86,22 @@ def reconcile(api, instance, tz, ledger=None):
             raise ValueError("可用假期余额不足")
         db.execute("INSERT INTO adjustments VALUES (?,?,?,?,?,?,0)", (instance,root,user,code,str(quota["quota_cycle"]),delta))
         db.commit()
-        api.set_leave_quota_hours(quota, total, instance)
+        # 修正单先消除上一版调整，再补回本次套件扣除量。
+        restored = total + target
+        if restored != int(quota["quota_num_per_hour"]):
+            api.set_leave_quota_hours(quota, restored, instance + (" 补回" if supplied and action != "REVOKE" else " 撤回调整"))
+        if target:
+            # -1 表示补回步骤完成，实际扣除尚未确认。写入结果不明时保留现场。
+            db.execute("UPDATE adjustments SET done=-1 WHERE event=?", (instance,))
+            db.commit()
+            current = api.get_vacation_quota(user, code)["result"]["leave_quotas"]
+            current = [q for q in current if q["userid"] == user and q["leave_code"] == code
+                       and str(q["quota_cycle"]) == str(quota["quota_cycle"])
+                       and q["start_time"] == quota["start_time"] and q["end_time"] == quota["end_time"]]
+            if len(current) != 1 or int(current[0]["quota_num_per_hour"]) != restored:
+                raise RuntimeError("补回后额度与预期不符，请核对抵扣台账")
+            if total < int(current[0]["used_num_per_hour"]):
+                raise ValueError("补回后可用余额不足，请核对抵扣台账")
+            api.set_leave_quota_hours(current[0], total, instance + " 实扣")
         db.execute("UPDATE adjustments SET done=1 WHERE event=?", (instance,))
         db.commit()
