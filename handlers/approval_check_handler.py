@@ -374,8 +374,11 @@ class ApprovalCheckHandler:
 
     # ------------------------------------------------------------------
     async def handle(self, data: dict):
-        if (self.process_code == leave_offset.PROCESS and data.get("type") == "finish"
-                and data.get("result") != "refuse" and not self.cfg.dry_run):
+        if self.process_code == leave_offset.PROCESS and data.get("type") == "finish":
+            self.logger.info("收到请假审批 finish 事件 | instanceId=%s | result=%s | dry_run=%s",
+                             data.get("processInstanceId"), data.get("result"), self.cfg.dry_run)
+            if data.get("result") == "refuse" or self.cfg.dry_run:
+                return
             await asyncio.to_thread(leave_offset.reconcile, self.api, data["processInstanceId"], self.tz)
             return
         if (data.get("type") or "") != self.STATUS_START:
